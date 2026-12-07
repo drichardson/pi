@@ -192,6 +192,8 @@ export class ModelRuntime implements Models {
 		auth: new Map(),
 	};
 	private availabilityRefreshSeq = 0;
+	/** The newest pass in the snapshot, or a later credential change that outdates the passes before it. */
+	private availabilityPublishedSeq = 0;
 	private availabilityErrorSeq = 0;
 	private readonly providerAvailabilitySeq = new Map<string, number>();
 	private availabilityError: string | undefined;
@@ -354,17 +356,26 @@ export class ModelRuntime implements Models {
 			),
 			this.credentials.list({ signal }),
 		]);
-		if (seq !== this.availabilityRefreshSeq) return;
-		const auth = new Map(checks);
-		const configuredProviders = new Set(
-			checks
-				.filter((entry): entry is [string, AuthCheck] => entry[1] !== undefined)
-				.map(([providerId]) => providerId),
-		);
+		// Only a newer result outdates this one. A newer pass that is still running does not: returning
+		// here would resolve the caller on a snapshot older than its request.
+		if (seq < this.availabilityPublishedSeq) return;
+		this.availabilityPublishedSeq = seq;
+		// This pass speaks for the providers it checked. One registered since keeps its current state
+		// until a pass that checked it publishes, and one unregistered since is left out.
+		const registered = new Set(this.models.getProviders().map((provider) => provider.id));
+		const checked = new Set(providers.map((provider) => provider.id));
+		const kept = (providerId: string) => registered.has(providerId) && !checked.has(providerId);
+		const auth = new Map([
+			...checks.filter(([providerId]) => registered.has(providerId)),
+			...[...this.snapshot.auth].filter(([providerId]) => kept(providerId)),
+		]);
 		this.snapshot = {
 			all: [...this.models.getModels()],
-			available: [...available],
-			configuredProviders,
+			available: [
+				...available.filter((model) => registered.has(model.provider)),
+				...this.snapshot.available.filter((model) => kept(model.provider)),
+			],
+			configuredProviders: new Set([...auth].flatMap(([providerId, check]) => (check ? [providerId] : []))),
 			storedProviders: new Set(credentials.map((entry) => entry.providerId)),
 			auth,
 		};
@@ -388,7 +399,7 @@ export class ModelRuntime implements Models {
 
 	private async refreshProviderAvailability(providerId: string, signal: AbortSignal): Promise<void> {
 		// Invalidate any full availability pass that started before this credential change.
-		++this.availabilityRefreshSeq;
+		this.availabilityPublishedSeq = ++this.availabilityRefreshSeq;
 		const providerSeq = (this.providerAvailabilitySeq.get(providerId) ?? 0) + 1;
 		this.providerAvailabilitySeq.set(providerId, providerSeq);
 		const errorSeq = ++this.availabilityErrorSeq;
